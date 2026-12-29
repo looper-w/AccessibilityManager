@@ -2442,6 +2442,12 @@ public class SettingsActivity extends AppCompatActivity {
                 .append(", stopOk=").append(stopOk)
                 .append(", stopMs=").append(stopMs)
                 .append(", hits={").append(pointHitsRaw).append("}\n");
+        diagReport.append("hookEntries: transportCall=")
+                .append(hideData.getLong(HideSelfTestService.RES_TRANSPORT_ENTRIES, 0L))
+                .append(", addClient=").append(hideData.getLong(HideSelfTestService.RES_ADD_CLIENT_ENTRIES, 0L))
+                .append(", enabledList=").append(hideData.getLong(HideSelfTestService.RES_ENABLED_LIST_ENTRIES, 0L))
+                .append(", settingsCache=").append(hideData.getLong(HideSelfTestService.RES_SETTINGS_READ_ENTRIES, 0L))
+                .append('\n');
         diagReport.append("hideValues: amEnabled=").append(amEnabled)
                 .append(", enabledCount=").append(enabledCount)
                 .append(", secureInt=").append(secureInt)

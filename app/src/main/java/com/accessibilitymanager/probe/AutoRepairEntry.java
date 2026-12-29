@@ -7,6 +7,7 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
@@ -336,9 +337,15 @@ public class AutoRepairEntry extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if ("android".equals(param.getPackageName()) || "system".equals(param.getPackageName())) {
+        String pkg = param.getPackageName();
+        if ("android".equals(pkg) || "system".equals(pkg)) {
             sIsSystemServer = true;
             initAndInstall(param.getClassLoader(), false);
+            return;
+        }
+        if (!sIsSystemServer && !"system_server".equals(sProcessName)) {
+            // 目标应用常规进程只安装轻量客户端 Hook，不启动 system_server 的保活线程与观察者。
+            ClientHideHook.install(this, param);
         }
     }
 
@@ -2440,6 +2447,70 @@ public class AutoRepairEntry extends XposedModule {
         EventLogBuffer.log("scan scheduled in " + delayMs + "ms (" + reason + ")");
     }
 
+    /**
+     * 由 system_server 的 sync_hide_v2 载荷构建客户端可读的固定 5 段配置。
+     *
+     * <p>1. 解决的真实场景：应用进程不能读 Settings，也不能查询 AMS/PM，必须由系统侧一次性把
+     *    “哪个目标包、隐藏还是仅显示、可见服务组件串”打包进只读远程偏好。
+     * <p>2. 前置假设与判断边界：两应用名单互斥去重，隐藏优先；可见服务组件仍由系统层快照解析。
+     * <p>3. 兜底补偿策略：无目标包或仅显示模式无有效服务时返回隐藏配置，绝不误隐藏无关应用。
+     */
+    static String buildClientHideConfigPayload(String enable, String hidePackages,
+            String spoofPackages, String visibleMode, String visibleServices) {
+        if (!"1".equals(enable)) {
+            return "0||||";
+        }
+        Set<String> hideSet = AccessibilityHideGuard.parsePackageSet(hidePackages);
+        Set<String> spoofSet = new LinkedHashSet<>(
+                AccessibilityHideGuard.parsePackageSet(spoofPackages));
+        spoofSet.removeAll(hideSet);
+        String target;
+        String mode = "hide";
+        if (!hideSet.isEmpty()) {
+            target = hideSet.iterator().next();
+        } else if (!spoofSet.isEmpty()) {
+            target = spoofSet.iterator().next();
+            mode = "spoof";
+        } else {
+            return "0||||";
+        }
+        boolean manual = AccessibilityHideGuard.VISIBLE_MODE_MANUAL.equals(
+                AccessibilityHideGuard.normalizeVisibleMode(visibleMode));
+        String services = "spoof".equals(mode) && manual
+                ? AccessibilityHideGuard.normalizeServiceComponentList(
+                        AccessibilityHideGuard.parseServiceComponentSet(visibleServices)) : "";
+        if ("spoof".equals(mode) && services.isEmpty()) {
+            // P0 防泄露：仅显示模式无有效服务时降级为隐藏全部服务。
+            mode = "hide";
+        }
+        return "1|" + target + "|" + mode + "|" + services + "|";
+    }
+
+    private static void publishClientHideConfig(String payload, long version) {
+        Context context = ModuleConfigStore.getContextOrSystem();
+        if (context == null) {
+            return;
+        }
+        try {
+            String[] parts = payload == null ? new String[0] : payload.split("\\|", -1);
+            if (parts.length < 5) {
+                return;
+            }
+            SharedPreferences prefs = context.getSharedPreferences(
+                    ClientHideHook.PREFS_NAME, Context.MODE_PRIVATE);
+            SharedPreferences.Editor editor = prefs.edit();
+            editor.putBoolean(ClientHideHook.KEY_ENABLED, "1".equals(parts[0]));
+            editor.putString(ClientHideHook.KEY_TARGET, parts[1]);
+            editor.putString(ClientHideHook.KEY_MODE, "spoof".equals(parts[2]) ? "spoof" : "hide");
+            editor.putString(ClientHideHook.KEY_SERVICES, parts[3]);
+            editor.putLong(ClientHideHook.KEY_UPDATED_AT, version);
+            editor.apply();
+        } catch (Throwable t) {
+            EventLogBuffer.log("publishClientHideConfig failed: " + t);
+        }
+        notifyCommandAck();
+    }
+
     private static void notifyCommandAck() {
         Context context = ModuleConfigStore.getContextOrSystem();
         if (context == null) {
@@ -2753,7 +2824,10 @@ public class AutoRepairEntry extends XposedModule {
                         + " hideAll=" + pkgCount + " visibleApps=" + spoofCount
                         + " visibleMode=" + visibleMode);
             }
-            notifyCommandAck();
+            publishClientHideConfig(
+                    buildClientHideConfigPayload(
+                            normEnable, pkgs, spoofPkgs, visibleMode, visibleServices),
+                    SystemClock.elapsedRealtimeNanos());
             return;
         }
 

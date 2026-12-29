@@ -91,6 +91,10 @@ public class HideSelfTestService extends Service {
     public static final String RES_VISIBLE_SNAPSHOT_READY = "visible_snapshot_ready";
     public static final String RES_QUERIES = "queries";
     public static final String RES_HITS = "hits";
+    public static final String RES_TRANSPORT_ENTRIES = "transport_call_entries";
+    public static final String RES_ADD_CLIENT_ENTRIES = "add_client_entries";
+    public static final String RES_ENABLED_LIST_ENTRIES = "enabled_list_entries";
+    public static final String RES_SETTINGS_READ_ENTRIES = "settings_read_entries";
     public static final String RES_LAST_HIT = "last_hit";
     public static final String RES_SELF_TEST_HITS = "self_test_hits";
     public static final String RES_ERROR = "error";
@@ -257,6 +261,10 @@ public class HideSelfTestService extends Service {
         dst.putBoolean(RES_VISIBLE_SNAPSHOT_READY, src.getBoolean("visible_snapshot_ready", false));
         dst.putLong(RES_QUERIES, src.getLong("queries", 0L));
         dst.putLong(RES_HITS, src.getLong("hits", 0L));
+        dst.putLong(RES_TRANSPORT_ENTRIES, src.getLong("transport_call_entries", 0L));
+        dst.putLong(RES_ADD_CLIENT_ENTRIES, src.getLong("add_client_entries", 0L));
+        dst.putLong(RES_ENABLED_LIST_ENTRIES, src.getLong("enabled_list_entries", 0L));
+        dst.putLong(RES_SETTINGS_READ_ENTRIES, src.getLong("settings_read_entries", 0L));
         dst.putString(RES_LAST_HIT, src.getString("last_hit", ""));
         dst.putString(RES_SELF_TEST_HITS, src.getString("self_test_hits", ""));
     }

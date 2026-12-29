@@ -55,6 +55,7 @@ final class AccessibilityHideGuard {
     static final String HOOK_ID_ADD_CLIENT = "a11y_hide_add_client";
     static final String HOOK_ID_ENABLED_LIST = "a11y_hide_enabled_list";
     static final String HOOK_ID_TRANSPORT_CALL_PREFIX = "a11y_hide_transport_call_";
+    static final String HOOK_ID_SETTINGS_READ = "a11y_hide_settings_name_value_cache";
 
     static final String AMS_CLASS = "com.android.server.accessibility.AccessibilityManagerService";
     static final String TRANSPORT_CLASS = "android.content.ContentProvider$Transport";
@@ -119,6 +120,10 @@ final class AccessibilityHideGuard {
     private static final String STATE_HIDE_QUERIES = "hide_queries";
     private static final String STATE_HIDE_HITS = "hide_hits";
     private static final String STATE_HIDE_LAST_HIT = "hide_last_hit";
+    private static final String STATE_TRANSPORT_ENTRIES = "hide_transport_entries";
+    private static final String STATE_ADD_CLIENT_ENTRIES = "hide_add_client_entries";
+    private static final String STATE_ENABLED_LIST_ENTRIES = "hide_enabled_list_entries";
+    private static final String STATE_SETTINGS_READ_ENTRIES = "hide_settings_read_entries";
 
     private static final ConcurrentHashMap<Integer, UidCacheEntry> sUidCache =
             new ConcurrentHashMap<>();
@@ -134,6 +139,19 @@ final class AccessibilityHideGuard {
     private static final ThreadLocal<Boolean> sTransportReentryGuard = new ThreadLocal<>();
     private static final AtomicLong sQueries = new AtomicLong();
     private static final AtomicLong sHits = new AtomicLong();
+    /**
+     * 无条件入口计数，用于区分“Hook 未执行”和“执行后被 authority/method/key 过滤”。
+     *
+     * <p>1. 解决的真实场景：Android 17 自检出现 transportSeen=0，但仅凭原实现无法区分
+     *    方法根本没进入 Hook、原方法抛异常、返回值不是 Bundle、还是 PID 窗口未命中。
+     * <p>2. 前置假设与判断边界：计数必须发生在 chain.proceed() 之前且不读取任何配置，
+     *    这样连原方法的 SecurityException 路径也会留下执行证据。
+     * <p>3. 兜底补偿策略：只做一次 AtomicLong 自增，不改变控制流、不吞异常、不二次 proceed。
+     */
+    private static final AtomicLong sTransportCallEntries = new AtomicLong();
+    private static final AtomicLong sAddClientEntries = new AtomicLong();
+    private static final AtomicLong sEnabledListEntries = new AtomicLong();
+    private static final AtomicLong sSettingsReadEntries = new AtomicLong();
     private static volatile String sLastHitSummary = "";
     private static volatile String sMountedSummary = "";
     /**
@@ -836,6 +854,7 @@ final class AccessibilityHideGuard {
         appendSelfTestHit(sb, "getEnabledList");
         appendSelfTestHit(sb, "GET_secure(" + KEY_ACCESSIBILITY_ENABLED + ")");
         appendSelfTestHit(sb, "GET_secure(" + KEY_ENABLED_SERVICES + ")");
+        appendSelfTestHit(sb, "Settings.cache");
         if (pid <= 0 || activePid == pid) {
             sSelfTestPid = -1;
             sSelfTestMode = SELF_TEST_MODE_NONE;
@@ -943,6 +962,11 @@ final class AccessibilityHideGuard {
         b.putBoolean("visible_snapshot_ready", snapshot != null);
         b.putLong("queries", sQueries.get());
         b.putLong("hits", sHits.get());
+        // 无条件入口计数与伪装命中数分开上报，避免再次出现“显示已挂载但无法证明执行”的黑盒。
+        b.putLong("transport_call_entries", sTransportCallEntries.get());
+        b.putLong("add_client_entries", sAddClientEntries.get());
+        b.putLong("enabled_list_entries", sEnabledListEntries.get());
+        b.putLong("settings_read_entries", sSettingsReadEntries.get());
         b.putString("last_hit", sLastHitSummary);
         b.putString("self_test_hits", pointHitsSummary == null ? "" : pointHitsSummary);
         return b;
@@ -1250,6 +1274,7 @@ final class AccessibilityHideGuard {
         List<String> issues = new ArrayList<>();
         installAmsHideHooks(module, classLoader, mountedHooksById, mounted, issues);
         installTransportCallHooks(module, classLoader, mountedHooksById, mounted, issues);
+        installSettingsNameValueCacheHook(module, classLoader, mountedHooksById, mounted, issues);
         sMountedSummary = joinNames(mounted, ",");
         sMountIssues = joinNames(issues, "; ");
         EventLogBuffer.log("[防检测] 隐藏无障碍钩子挂载完成: "
@@ -1299,6 +1324,7 @@ final class AccessibilityHideGuard {
                         .setId(HOOK_ID_ADD_CLIENT)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            sAddClientEntries.incrementAndGet();
                             Object thisObj = chain.getThisObject();
                             if (thisObj != null && sAmsInstance == null) {
                                 sAmsInstance = thisObj;
@@ -1405,6 +1431,7 @@ final class AccessibilityHideGuard {
                         .setId(HOOK_ID_ENABLED_LIST)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            sEnabledListEntries.incrementAndGet();
                             Object thisObj = chain.getThisObject();
                             if (thisObj != null && sAmsInstance == null) {
                                 sAmsInstance = thisObj;
@@ -1525,6 +1552,12 @@ final class AccessibilityHideGuard {
                         .setId(hookId)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            // 无条件入口计数必须早于 proceed：原方法抛 SecurityException 时也要留下执行证据。
+                            sTransportCallEntries.incrementAndGet();
+                            int entrySelfTestMode = getCurrentCallerSelfTestMode();
+                            if (entrySelfTestMode != SELF_TEST_MODE_NONE) {
+                                sSelfTestTransportSeen.incrementAndGet();
+                            }
                             // 关键防御：先执行原方法且不包进 try/catch。
                             // 系统 SettingsProvider.call 因权限不足抛出的 SecurityException 等异常
                             // 必须原样透传给调用方，绝不能误判为 Hook 失败，更严禁二次调用 chain.proceed()。
@@ -1532,11 +1565,8 @@ final class AccessibilityHideGuard {
                             boolean perf = HookPerfStats.isEnabled();
                             long t0 = perf ? System.nanoTime() : 0L;
                             // 热路径快判优先于 ThreadLocal.get()：未开启防检测且不在自检窗口时零锁/零查表直接放行
-                            int selfTestMode = getCurrentCallerSelfTestMode();
+                            int selfTestMode = entrySelfTestMode;
                             boolean selfTest = selfTestMode != SELF_TEST_MODE_NONE;
-                            if (selfTest) {
-                                sSelfTestTransportSeen.incrementAndGet();
-                            }
                             Set<String> blocked = selfTest ? null : getActiveBlockedPackages();
                             Set<String> spoofed = selfTest ? null : getActiveSpoofPackages();
                             if ((!selfTest && blocked == null && spoofed == null) || !(result instanceof Bundle)) {
@@ -1609,6 +1639,128 @@ final class AccessibilityHideGuard {
             issues.add("transportCallNotMounted(candidates="
                     + describeDeclaredMethods(transportClass, "call") + ")");
         }
+    }
+
+    /**
+     * 匹配 Settings.NameValueCache.getStringForUser 的精确重载。
+     *
+     * <p>1. 解决的真实场景：Android 12~17 的 Settings.Secure 读取会经过进程内 mValues 缓存，
+     *    缓存命中时完全不经过 ContentProvider.Transport.call；只 Hook Provider 层会留下永久缺口。
+     * <p>2. 前置假设与判断边界：仅匹配 (ContentResolver, String, int) -> String，其他重载保持不干预。
+     * <p>3. 兜底补偿策略：纯反射匹配失败只记录 mount issue，绝不阻止 AMS 与 Transport Hook。
+     */
+    static Method findSettingsNameValueCacheMethod(Class<?> cacheClass) {
+        if (cacheClass == null) {
+            return null;
+        }
+        for (Method method : cacheClass.getDeclaredMethods()) {
+            if (!"getStringForUser".equals(method.getName())
+                    || !String.class.equals(method.getReturnType())) {
+                continue;
+            }
+            Class<?>[] params = method.getParameterTypes();
+            if (params.length == 3
+                    && "android.content.ContentResolver".equals(params[0].getName())
+                    && String.class.equals(params[1])
+                    && isIntType(params[2])) {
+                return method;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 挂载 Settings 进程内缓存读取 Hook，补齐 Provider 层无法覆盖的缓存命中路径。
+     *
+     * <p>1. 解决的真实场景：NameValueCache.mValues 在同一进程内缓存 accessibility_enabled 与
+     *    enabled_accessibility_services，后续读取可直接返回旧真值，导致 Transport Hook 显示零命中。
+     * <p>2. 前置假设与判断边界：沿用 services.jar ClassLoader 的父委派加载 framework 类；
+     *    Hook 内只读纯内存配置与可见服务快照，严禁读取 Settings 或调用 AMS/PM，避免重入和死锁。
+     * <p>3. 兜底补偿策略：先且仅调用一次原方法，异常原样透传；后处理异常不改变返回值，
+     *    不主动清理客户端 mValues，持续由本 Hook 返回一致伪装值。
+     */
+    private static void installSettingsNameValueCacheHook(XposedModule module, ClassLoader classLoader,
+            Map<String, Executable> mountedHooksById, List<String> mounted, List<String> issues) {
+        final Class<?> cacheClass;
+        try {
+            cacheClass = classLoader.loadClass("android.provider.Settings$NameValueCache");
+        } catch (Throwable t) {
+            issues.add("loadNameValueCache:" + formatShortThrowable(t));
+            EventLogBuffer.log("[防检测] 加载 Settings.NameValueCache 失败: " + t);
+            return;
+        }
+        Method method = findSettingsNameValueCacheMethod(cacheClass);
+        if (method == null) {
+            issues.add("nameValueCacheMethodNotFound(candidates="
+                    + describeDeclaredMethods(cacheClass, "getStringForUser") + ")");
+            EventLogBuffer.log("[防检测] 未找到 NameValueCache.getStringForUser 匹配重载");
+            return;
+        }
+        try {
+            module.hook(method)
+                    .setId(HOOK_ID_SETTINGS_READ)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        sSettingsReadEntries.incrementAndGet();
+                        int selfTestMode = getCurrentCallerSelfTestMode();
+                        // 必须先执行原方法且不捕获异常；SecurityException 等必须原样透传，禁止二次 proceed。
+                        Object result = chain.proceed();
+                        if (selfTestMode != SELF_TEST_MODE_NONE) {
+                            recordHit(SELF_TEST_CALLER_TAG, "Settings.cache", true);
+                        }
+                        Set<String> blocked = selfTestMode != SELF_TEST_MODE_NONE
+                                ? null : getActiveBlockedPackages();
+                        Set<String> spoofed = selfTestMode != SELF_TEST_MODE_NONE
+                                ? null : getActiveSpoofPackages();
+                        if (blocked == null && spoofed == null) {
+                            return result;
+                        }
+                        String key = extractStringArg(chain.getArgs(), 1, null);
+                        if (!KEY_ENABLED_SERVICES.equals(key)
+                                && !KEY_ACCESSIBILITY_ENABLED.equals(key)) {
+                            return result;
+                        }
+                        CallerMatch match = matchCallerAction(blocked, spoofed,
+                                AccessibilityHideGuard::resolveCallingPackages);
+                        if (match == null) {
+                            return result;
+                        }
+                        try {
+                            if (Boolean.TRUE.equals(sTransportReentryGuard.get())) {
+                                return result;
+                            }
+                            sTransportReentryGuard.set(Boolean.TRUE);
+                            String spoofComponent = match.mode == MODE_SPOOF_READER
+                                    ? getCachedVisibleSnapshotForCurrentCaller().secureServicesValue : null;
+                            String replacement = replacementValueForSecureKey(
+                                    key, match.mode, spoofComponent);
+                            if (replacement != null) {
+                                recordHit(match.pkg, "Settings.cache", false);
+                                return replacement;
+                            }
+                        } catch (Throwable t) {
+                            logHookGuardFailure("Settings.cache", t);
+                        } finally {
+                            sTransportReentryGuard.remove();
+                        }
+                        return result;
+                    });
+            if (mountedHooksById != null) {
+                mountedHooksById.put(HOOK_ID_SETTINGS_READ, method);
+            }
+            mounted.add("Settings.NameValueCache");
+        } catch (Throwable t) {
+            issues.add("hookNameValueCache:" + formatShortThrowable(t));
+            EventLogBuffer.log("[防检测] 挂载 NameValueCache.getStringForUser 失败: " + t);
+        }
+    }
+
+    private static String extractStringArg(List<?> args, int index, String fallback) {
+        if (args == null || index < 0 || index >= args.size()) {
+            return fallback;
+        }
+        Object value = args.get(index);
+        return value instanceof String ? (String) value : fallback;
     }
 
     /**
@@ -2361,6 +2513,10 @@ final class AccessibilityHideGuard {
                         ? "<none>" : snap.secureServicesValue)
                 .append(" queries=").append(sQueries.get())
                 .append(" hits=").append(sHits.get())
+                .append(" entries={transport=").append(sTransportCallEntries.get())
+                .append(",addClient=").append(sAddClientEntries.get())
+                .append(",enabledList=").append(sEnabledListEntries.get())
+                .append(",settingsCache=").append(sSettingsReadEntries.get()).append('}')
                 .append(" pmBound=").append(pmBound)
                 .append(" hooks=").append(sMountedSummary.isEmpty() ? "未挂载" : sMountedSummary);
         if (!sMountIssues.isEmpty()) {
@@ -2389,9 +2545,31 @@ final class AccessibilityHideGuard {
         return sQueries.get();
     }
 
+    static Map<String, Long> getEntryCountersForTesting() {
+        Map<String, Long> out = new java.util.LinkedHashMap<>();
+        out.put("transportCallEntries", sTransportCallEntries.get());
+        out.put("addClientEntries", sAddClientEntries.get());
+        out.put("enabledListEntries", sEnabledListEntries.get());
+        out.put("settingsReadEntries", sSettingsReadEntries.get());
+        return out;
+    }
+
+    static void recordEntryCountersForTesting(long transport, long addClient, long enabledList,
+            long settingsRead) {
+        sTransportCallEntries.addAndGet(transport);
+        sAddClientEntries.addAndGet(addClient);
+        sEnabledListEntries.addAndGet(enabledList);
+        sSettingsReadEntries.addAndGet(settingsRead);
+    }
+
     static void saveHotReloadState(Map<String, Object> state) {
         state.put(STATE_HIDE_QUERIES, sQueries.get());
         state.put(STATE_HIDE_HITS, sHits.get());
+        // 入口计数属于诊断连续性状态；热重载后继续累计，不清零也不污染新代自检 PID 窗口。
+        state.put(STATE_TRANSPORT_ENTRIES, sTransportCallEntries.get());
+        state.put(STATE_ADD_CLIENT_ENTRIES, sAddClientEntries.get());
+        state.put(STATE_ENABLED_LIST_ENTRIES, sEnabledListEntries.get());
+        state.put(STATE_SETTINGS_READ_ENTRIES, sSettingsReadEntries.get());
         if (!sLastHitSummary.isEmpty()) {
             state.put(STATE_HIDE_LAST_HIT, sLastHitSummary);
         }
@@ -2408,6 +2586,22 @@ final class AccessibilityHideGuard {
         Object hits = state.get(STATE_HIDE_HITS);
         if (hits instanceof Long) {
             sHits.set((Long) hits);
+        }
+        Object transportEntries = state.get(STATE_TRANSPORT_ENTRIES);
+        if (transportEntries instanceof Long) {
+            sTransportCallEntries.set((Long) transportEntries);
+        }
+        Object addClientEntries = state.get(STATE_ADD_CLIENT_ENTRIES);
+        if (addClientEntries instanceof Long) {
+            sAddClientEntries.set((Long) addClientEntries);
+        }
+        Object enabledListEntries = state.get(STATE_ENABLED_LIST_ENTRIES);
+        if (enabledListEntries instanceof Long) {
+            sEnabledListEntries.set((Long) enabledListEntries);
+        }
+        Object settingsReadEntries = state.get(STATE_SETTINGS_READ_ENTRIES);
+        if (settingsReadEntries instanceof Long) {
+            sSettingsReadEntries.set((Long) settingsReadEntries);
         }
         Object lastHit = state.get(STATE_HIDE_LAST_HIT);
         if (lastHit instanceof String) {
@@ -2465,6 +2659,10 @@ final class AccessibilityHideGuard {
         clearForHotReload();
         sQueries.set(0L);
         sHits.set(0L);
+        sTransportCallEntries.set(0L);
+        sAddClientEntries.set(0L);
+        sEnabledListEntries.set(0L);
+        sSettingsReadEntries.set(0L);
         sLastHitSummary = "";
     }
 }

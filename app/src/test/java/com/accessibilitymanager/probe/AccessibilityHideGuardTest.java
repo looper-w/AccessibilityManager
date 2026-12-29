@@ -228,6 +228,110 @@ public class AccessibilityHideGuardTest {
     }
 
     @Test
+    public void entryCounters_surviveHotReloadWhileSelfTestStateIsCleared() {
+        AccessibilityHideGuard.recordEntryCountersForTesting(42L, 3L, 5L, 7L);
+        AccessibilityHideGuard.startSelfTestAt(4321, 10_000L);
+        assertEquals(Long.valueOf(42L),
+                AccessibilityHideGuard.getEntryCountersForTesting().get("transportCallEntries"));
+
+        Map<String, Object> saved = new HashMap<>();
+        AccessibilityHideGuard.saveHotReloadState(saved);
+        AccessibilityHideGuard.clearForHotReload();
+        // 旧代清理只清空自检隔离态，入口诊断计数在 save/restore 之间保持连续。
+        assertEquals(Long.valueOf(42L),
+                AccessibilityHideGuard.getEntryCountersForTesting().get("transportCallEntries"));
+        assertFalse(AccessibilityHideGuard.isSelfTestPidActive(4321, 10_100L));
+
+        AccessibilityHideGuard.restoreHotReloadState(saved);
+        Map<String, Long> restored = AccessibilityHideGuard.getEntryCountersForTesting();
+        assertEquals(Long.valueOf(42L), restored.get("transportCallEntries"));
+        assertEquals(Long.valueOf(3L), restored.get("addClientEntries"));
+        assertEquals(Long.valueOf(5L), restored.get("enabledListEntries"));
+        assertEquals(Long.valueOf(7L), restored.get("settingsReadEntries"));
+    }
+
+    @Test
+    public void findSettingsNameValueCacheMethod_matchesOnlyAndroid17GetStringForUser() {
+        assertNull(AccessibilityHideGuard.findSettingsNameValueCacheMethod(null));
+        assertNull(AccessibilityHideGuard.findSettingsNameValueCacheMethod(Object.class));
+        try {
+            assertNotNull(AccessibilityHideGuard.findSettingsNameValueCacheMethod(
+                    TestNameValueCache.class));
+        } catch (NoClassDefFoundError ignored) {
+            // JVM 单测无 android.content.ContentResolver 时跳过，真机 ART 上存在。
+        }
+    }
+
+    /** 与 Android 17 NameValueCache.getStringForUser 精确同签名的 JVM 桩。 */
+    public static final class TestNameValueCache {
+        public String getStringForUser(android.content.ContentResolver cr, String name, int userId) {
+            return null;
+        }
+
+        public String getStringForUser(String name) {
+            return null;
+        }
+    }
+
+    @Test
+    public void buildClientHideConfigPayload_keepsHidePriorityAndP0Fallback() {
+        assertEquals("0||||", AutoRepairEntry.buildClientHideConfigPayload(
+                "0", "com.target.app", "", "auto", ""));
+        assertEquals("0||||", AutoRepairEntry.buildClientHideConfigPayload(
+                "1", "", "", "auto", ""));
+        assertEquals("1|com.hide.app|hide||",
+                AutoRepairEntry.buildClientHideConfigPayload(
+                        "1", "com.hide.app", "com.hide.app:com.spoof.app", "manual",
+                        "com.android.settings/.Settings"));
+        assertEquals("1|com.spoof.app|spoof|com.android.settings/com.android.settings.Settings|",
+                AutoRepairEntry.buildClientHideConfigPayload(
+                        "1", "", "com.spoof.app", "manual",
+                        "com.android.settings/.Settings"));
+        // 仅显示模式无有效服务时必须降级为隐藏，绝不放行真实列表
+        assertEquals("1|com.spoof.app|hide||",
+                AutoRepairEntry.buildClientHideConfigPayload(
+                        "1", "", "com.spoof.app", "manual", ""));
+    }
+
+    @Test
+    public void clientHideHook_skipsManagerAndSystemProcesses() {
+        assertTrue(ClientHideHook.shouldSkipProcess("com.accessibilitymanager.pro", "com.accessibilitymanager.pro"));
+        assertTrue(ClientHideHook.shouldSkipProcess(
+                "com.accessibilitymanager.pro", "com.accessibilitymanager.pro:hide_probe"));
+        assertTrue(ClientHideHook.shouldSkipProcess(
+                "com.accessibilitymanager.pro", "com.accessibilitymanager.pro:hide_probe_visible"));
+        assertTrue(ClientHideHook.shouldSkipProcess("android", "android"));
+        assertTrue(ClientHideHook.shouldSkipProcess("system", "system_server"));
+        assertTrue(ClientHideHook.shouldSkipProcess(null, "com.target.app"));
+        assertFalse(ClientHideHook.shouldSkipProcess("com.target.app", "com.target.app"));
+    }
+
+    @Test
+    public void clientHidePolicy_secureReplacementMatchesHideAndSpoofFallback() {
+        ClientHideHook.ClientHidePolicy hide = new ClientHideHook.ClientHidePolicy(
+                true, AccessibilityHideGuard.MODE_HIDE, "", Collections.<String>emptySet());
+        assertEquals("0", AccessibilityHideGuard.replacementValueForSecureKey(
+                AccessibilityHideGuard.KEY_ACCESSIBILITY_ENABLED, hide.mode,
+                hide.secureServicesValue));
+        assertEquals("", AccessibilityHideGuard.replacementValueForSecureKey(
+                AccessibilityHideGuard.KEY_ENABLED_SERVICES, hide.mode,
+                hide.secureServicesValue));
+        assertNull(AccessibilityHideGuard.replacementValueForSecureKey(
+                "other_key", hide.mode, hide.secureServicesValue));
+
+        ClientHideHook.ClientHidePolicy spoof = new ClientHideHook.ClientHidePolicy(
+                true, AccessibilityHideGuard.MODE_SPOOF_READER, "com.android.settings/.Settings",
+                AccessibilityHideGuard.parseServiceComponentSet("com.android.settings/.Settings"));
+        assertEquals("1", AccessibilityHideGuard.replacementValueForSecureKey(
+                AccessibilityHideGuard.KEY_ACCESSIBILITY_ENABLED, spoof.mode,
+                spoof.secureServicesValue));
+        assertEquals("com.android.settings/.Settings",
+                AccessibilityHideGuard.replacementValueForSecureKey(
+                        AccessibilityHideGuard.KEY_ENABLED_SERVICES, spoof.mode,
+                        spoof.secureServicesValue));
+    }
+
+    @Test
     public void getActiveBlockedPackages_neverReadsSettingsWhenModuleEnableCacheIsNull() {
         // 回归测试：模拟从旧代热重载后 sModuleEnabledCache 尚未预热（null），
         // 即使 hide 开关与黑名单已就绪也必须纯内存返回 null，绝不能触发 Settings.Secure 递归。
